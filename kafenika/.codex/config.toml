@@ -1,0 +1,10 @@
+# Configuración del proyecto; verificada con Codex 0.154.0-alpha.6.2.
+model = "gpt-6-astra"
+model_reasoning_effort = "high"
+
+[agents]
+enabled = true
+default_subagent_model = "gpt-5.6-luna"
+default_subagent_reasoning_effort = "high"
+# El límite excluye al agente principal: 1 supervisor + hasta 3 workers.
+max_concurrent_threads_per_session = 3

@@ -1,0 +1,403 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Pase Vivo website - private S3, Wallet samples and demo API routing
+Parameters:
+  SiteCertificateArn:
+    Type: String
+    Default: arn:aws:acm:us-east-1:345667997438:certificate/dd0983c7-c736-4d27-9078-32b06b9deddc
+    Description: Issued ACM certificate in us-east-1 for pasevivo.com and www.pasevivo.com
+  BrumaApiDomain:
+    Type: String
+    Default: c1m15h1oe1.execute-api.us-east-1.amazonaws.com
+    Description: Existing Bruma Cafe REST API origin hostname
+  PilatesApiDomain:
+    Type: String
+    Default: o9jjj71tb6.execute-api.us-east-1.amazonaws.com
+    Description: Existing Pilates REST API origin hostname
+  SamplesApiDomain:
+    Type: String
+    Description: API origin hostname from PaseVivoSamplesStack output ApiDomain
+Resources:
+  KafenikaCanonicalRedirect:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-kafenika-canonical'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Move Kafenika visitors to the official canonical domain
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var prefix = request.uri.indexOf('/brumacafe/kafenika') === 0 ? '/brumacafe/kafenika' : '/kafenika';
+          var path = request.uri.slice(prefix.length) || '/';
+          // Old demo forms did not create persistent accounts; take those visitors to enrollment.
+          if (prefix === '/brumacafe/kafenika' || path.indexOf('/wallet/') === 0 && !/^\/wallet\/[0-9]+\//.test(path)) path = '/';
+          var pairs = [];
+          var query = request.querystring;
+          for (var name in query) {
+            var values = query[name].multiValue || [query[name]];
+            for (var i = 0; i < values.length; i++) pairs.push(name + '=' + values[i].value);
+          }
+          var location = 'https://kafenikacoffee.com' + path + (pairs.length ? '?' + pairs.join('&') : '');
+          return {statusCode: 308, statusDescription: 'Permanent Redirect', headers: {location: {value: location}, 'cache-control': {value: 'no-store'}}};
+        }
+  SiteRootRewrite:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-site-root'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Resolve the site homepage only for the S3 behavior
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          if (request.uri === '/') request.uri = '/index.html';
+          return request;
+        }
+  BrumaPathRewrite:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-bruma-prefix'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Route Bruma requests to its existing API without the public prefix
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var prefix = '/brumacafe';
+          if (request.uri === prefix || request.uri.indexOf(prefix + '/') === 0) {
+            request.headers['x-pasevivo-host'] = {value: request.headers.host.value};
+            request.uri = request.uri.slice(prefix.length) || '/';
+          }
+          return request;
+        }
+  PilatesPathRewrite:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-pilates-prefix'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Route Pilates requests to its existing API without the public prefix
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var prefix = '/brumapilates';
+          if (request.uri === prefix || request.uri.indexOf(prefix + '/') === 0) {
+            request.headers['x-pasevivo-host'] = {value: request.headers.host.value};
+            request.uri = request.uri.slice(prefix.length) || '/';
+          }
+          return request;
+        }
+  SamplesPathRewrite:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-samples-prefix'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Route public Wallet samples to their independent API
+        Runtime: cloudfront-js-2.0
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          var prefix = '/muestras';
+          if (request.uri === prefix || request.uri.indexOf(prefix + '/') === 0) {
+            request.uri = request.uri.slice(prefix.length) || '/';
+          }
+          return request;
+        }
+  SiteBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Project
+          Value: PaseVivo
+  OriginAccess:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-s3'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+  SiteCachePolicy:
+    Type: AWS::CloudFront::CachePolicy
+    Properties:
+      CachePolicyConfig:
+        Name: !Sub '${AWS::StackName}-static'
+        DefaultTTL: 86400
+        MinTTL: 0
+        MaxTTL: 31536000
+        ParametersInCacheKeyAndForwardedToOrigin:
+          EnableAcceptEncodingBrotli: true
+          EnableAcceptEncodingGzip: true
+          CookiesConfig:
+            CookieBehavior: none
+          HeadersConfig:
+            HeaderBehavior: none
+          QueryStringsConfig:
+            QueryStringBehavior: none
+  ResponseHeaders:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-headers'
+        SecurityHeadersConfig:
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: strict-origin-when-cross-origin
+            Override: true
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: false
+            Preload: false
+            Override: true
+  Distribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Pase Vivo commercial website
+        Aliases:
+          - pasevivo.com
+          - www.pasevivo.com
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Origins:
+          - Id: private-site
+            DomainName: !GetAtt SiteBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt OriginAccess.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: bruma-api
+            DomainName: !Ref BrumaApiDomain
+            OriginPath: /prod
+            OriginCustomHeaders:
+              - HeaderName: x-pasevivo-proxy
+                HeaderValue: brumacafe
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60
+          - Id: pilates-api
+            DomainName: !Ref PilatesApiDomain
+            OriginPath: /prod
+            OriginCustomHeaders:
+              - HeaderName: x-pasevivo-proxy
+                HeaderValue: brumapilates
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60
+          - Id: samples-api
+            DomainName: !Ref SamplesApiDomain
+            OriginPath: /prod
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 30
+        CacheBehaviors:
+          - PathPattern: /brumacafe/kafenika
+            TargetOriginId: private-site
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt KafenikaCanonicalRedirect.FunctionARN
+          - PathPattern: /brumacafe/kafenika/*
+            TargetOriginId: private-site
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt KafenikaCanonicalRedirect.FunctionARN
+          - PathPattern: /kafenika
+            TargetOriginId: private-site
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt KafenikaCanonicalRedirect.FunctionARN
+          - PathPattern: /kafenika/*
+            TargetOriginId: private-site
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt KafenikaCanonicalRedirect.FunctionARN
+          - PathPattern: /brumacafe
+            TargetOriginId: bruma-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed-CachingDisabled and Managed-AllViewerExceptHostHeader.
+            # API Gateway must receive its own Host, plus viewer auth/cookies/query.
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt BrumaPathRewrite.FunctionARN
+          - PathPattern: /brumacafe/*
+            TargetOriginId: bruma-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt BrumaPathRewrite.FunctionARN
+          - PathPattern: /brumapilates
+            TargetOriginId: pilates-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            # Managed-CachingDisabled and Managed-AllViewerExceptHostHeader.
+            # API Gateway must receive its own Host, plus viewer auth/cookies/query.
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt PilatesPathRewrite.FunctionARN
+          - PathPattern: /brumapilates/*
+            TargetOriginId: pilates-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt PilatesPathRewrite.FunctionARN
+          - PathPattern: /muestras
+            TargetOriginId: samples-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ResponseHeaders
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt SamplesPathRewrite.FunctionARN
+          - PathPattern: /muestras/*
+            TargetOriginId: samples-api
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+            ResponseHeadersPolicyId: !Ref ResponseHeaders
+            FunctionAssociations:
+              - EventType: viewer-request
+                FunctionARN: !GetAtt SamplesPathRewrite.FunctionARN
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 500
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 502
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 503
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 504
+            ErrorCachingMinTTL: 0
+        DefaultCacheBehavior:
+          TargetOriginId: private-site
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: !Ref SiteCachePolicy
+          ResponseHeadersPolicyId: !Ref ResponseHeaders
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt SiteRootRewrite.FunctionARN
+        ViewerCertificate:
+          AcmCertificateArn: !Ref SiteCertificateArn
+          SslSupportMethod: sni-only
+          MinimumProtocolVersion: TLSv1.2_2021
+      Tags:
+        - Key: Project
+          Value: PaseVivo
+  SiteBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref SiteBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCloudFrontRead
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${Distribution}'
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt SiteBucket.Arn
+              - !Sub '${SiteBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: false
+Outputs:
+  SamplesUrl:
+    Value: https://pasevivo.com/muestras/
+  PilatesUrl:
+    Value: https://pasevivo.com/brumapilates/
+  BrumaUrl:
+    Value: https://pasevivo.com/brumacafe/
+  CustomSiteUrl:
+    Value: https://pasevivo.com
+  SiteUrl:
+    Value: !Sub 'https://${Distribution.DomainName}'
+  BucketName:
+    Value: !Ref SiteBucket
+  DistributionId:
+    Value: !Ref Distribution
+

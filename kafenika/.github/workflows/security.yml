@@ -1,0 +1,43 @@
+name: Security and tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            infra/requirements.txt
+      - name: Install runtime and development dependencies
+        run: python -m pip install --upgrade pip && python -m pip install -r requirements-dev.txt -r infra/requirements.txt
+      - name: Compile Python sources
+        run: python -m compileall -q app infra scripts
+      - name: Run tests
+        run: python -m pytest -q
+      - name: High-confidence secret scan
+        run: python scripts/security_checks.py
+      - name: Bandit (medium and high severity)
+        run: python -m bandit -r app infra -ll -f json -o "$RUNNER_TEMP/bandit.json"
+      - name: Dependency audit (runtime)
+        run: python -m pip_audit -r requirements.txt --strict --format json -o "$RUNNER_TEMP/pip-audit-runtime.json"
+      - name: Dependency audit (infrastructure)
+        # GHSA-464c-974j-9xm6 (Low, CVSS 3.3) affects CodeBuild S3LoggingOptions.
+        # This stack has no CodeBuild construct. Reassess this exact exception if
+        # CodeBuild is introduced; all other dependency advisories still fail CI.
+        # https://github.com/aws/aws-cdk/security/advisories/GHSA-464c-974j-9xm6
+        run: python -m pip_audit -r infra/requirements.txt --strict --ignore-vuln GHSA-464c-974j-9xm6 --format json -o "$RUNNER_TEMP/pip-audit-infra.json"

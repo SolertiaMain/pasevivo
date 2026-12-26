@@ -1,0 +1,8 @@
+-r requirements.txt
+pytest==9.1.1
+httpx==0.28.1
+uvicorn==0.49.0
+bandit==1.9.4
+pip-audit==2.10.1
+detect-secrets==1.5.0
+moto[dynamodb]==5.2.3
